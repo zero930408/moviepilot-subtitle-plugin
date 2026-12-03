@@ -1,0 +1,15 @@
+{
+  "StrmAiSubtitle": {
+    "name": "STRM AI 字幕",
+    "description": "扫描 strm 直链，ffmpeg 边读边抽音轨 + faster-whisper 转录生成 SRT，视频本体不落盘。定时 + 命令 /strm字幕 触发。",
+    "labels": "字幕,STRM,AI",
+    "version": "1.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "zero",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "首次发布：本地 strm 目录扫描、外部 venv 转录、定时与远程命令触发。"
+    }
+  }
+}
