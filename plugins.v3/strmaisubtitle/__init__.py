@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-STRM AI 字幕（MoviePilot V3 插件）
+STRM AI 字幕（MoviePilot V3 插件 · 容器内部署版）
 
 扫描本地目录里的 .strm 文件，读取其中的直链（http/https），用 ffmpeg 边读边只抽
-音轨（视频本体不落盘），再交给外部 Python 环境里的 faster-whisper 转录为 SRT，
-写到与 strm 同名的 .srt，供 Emby/Jellyfin 自动挂载。
+音轨（视频本体不落盘），再用宿主容器内已安装的 faster-whisper 转录成 SRT，写到与
+strm 同名的 .srt，供 Emby/Jellyfin 自动挂载。
+
+与 AutoSubv3 等"本地视频 ASR"插件互补：本插件专门处理 strm 直链场景。
 
 设计要点
 --------
-* 插件本体不导入 faster-whisper / ctranslate2，避免污染 MoviePilot 宿主依赖、避免占用 C 盘。
-  重依赖全部在用户自己的 venv（如 B:/ai/venv-whisper）里，通过 subprocess 调用 worker.py。
-* ffmpeg 抽音轨、临时 wav、模型缓存的目录都可配置到非系统盘，绕开 C 盘空间不足。
+* 直接在 MoviePilot 宿主进程内调用 faster-whisper / ffmpeg，复用容器已有依赖，
+  不需要外部 venv，不污染依赖图。
 * 转录是重 CPU/GPU 任务，放在独立后台线程里串行执行，避免阻塞 MoviePilot 事件循环。
+* 模型只加载一次并缓存复用；临时音频目录、模型缓存目录均可配置到有空间的位置。
 * 触发方式：定时服务（CronTrigger）+ 远程命令 /strm字幕。
 """
 
-import json
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -25,7 +25,7 @@ from typing import Any, Optional
 from app.plugins import _PluginBase
 from app.schemas.types import EventType
 
-# V3 稳定 SDK 入口；用兼容导入保证在部分早期 V3 宿主上也能加载
+# V3 稳定 SDK 入口；兼容早期 V3 宿主
 try:
     from app.sdk.events import Event, eventmanager
     from app.sdk.logging import logger
@@ -38,6 +38,12 @@ try:
 except ImportError:  # pragma: no cover
     CronTrigger = None  # type: ignore
 
+# core 模块与 __init__.py 同目录；按宿主插件加载方式兼容点号/顶层导入
+try:
+    from . import core
+except ImportError:  # pragma: no cover
+    import core  # type: ignore
+
 STRM_SUFFIX = ".strm"
 MODELS = ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
 
@@ -48,20 +54,19 @@ class StrmAiSubtitle(_PluginBase):
     plugin_name = "STRM AI 字幕"
     plugin_desc = "扫描 strm 直链，ffmpeg 边读边抽音轨 + faster-whisper 转录生成 SRT，视频本体不落盘"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "2.0.0"
     plugin_author = "zero"
     author_url = ""
     plugin_config_prefix = "strmaisubtitle_"
     plugin_order = 50
     auth_level = 1
 
-    # ---- 运行时状态（不落库，重载即重建）----
+    # ---- 配置项 ----
     _enabled = False
     _strm_dir: str = ""
-    _python_path: str = ""
     _ffmpeg_path: str = ""
     _ffmpeg_args: str = ""
-    _model: str = "small"
+    _model: str = "base"
     _language: str = "zh"
     _auto_detect: bool = False
     _device: str = "cpu"
@@ -73,12 +78,12 @@ class StrmAiSubtitle(_PluginBase):
 
     def __init__(self) -> None:
         super().__init__()
-        self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._running = False
         self._last_summary: str = "尚未运行"
-        self._last_proc: Optional[subprocess.Popen] = None
+        self._model_cache = None  # 复用加载好的 WhisperModel
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -88,10 +93,9 @@ class StrmAiSubtitle(_PluginBase):
         config = config or {}
         self._enabled = bool(config.get("enabled"))
         self._strm_dir = str(config.get("strm_dir") or "").strip()
-        self._python_path = str(config.get("python_path") or "").strip()
         self._ffmpeg_path = str(config.get("ffmpeg_path") or "").strip()
         self._ffmpeg_args = str(config.get("ffmpeg_args") or "").strip()
-        self._model = str(config.get("model") or "small").strip()
+        self._model = str(config.get("model") or "base").strip()
         self._language = str(config.get("language") or "zh").strip()
         self._auto_detect = bool(config.get("auto_detect"))
         self._device = str(config.get("device") or "cpu").strip()
@@ -109,18 +113,11 @@ class StrmAiSubtitle(_PluginBase):
 
     @staticmethod
     def get_api() -> list[dict[str, Any]]:
-        """本插件不注册后端 API。"""
         return []
 
     def stop_service(self) -> None:
-        """插件停用/重载时，请求停止后台任务并终止正在运行的子进程。"""
+        """停用/重载时请求停止后台任务。"""
         self._stop_event.set()
-        proc = self._last_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
 
     # ------------------------------------------------------------------
     # 配置页 / 详情页
@@ -130,32 +127,21 @@ class StrmAiSubtitle(_PluginBase):
             {
                 "component": "VForm",
                 "content": [
-                    {
-                        "component": "VSwitch",
-                        "props": {"model": "enabled", "label": "启用插件"},
-                    },
+                    {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}},
                     {
                         "component": "VTextField",
                         "props": {
                             "model": "strm_dir",
                             "label": "STRM 根目录（递归扫描）",
-                            "hint": "例如 B:/媒体库/电影，插件会递归查找其中的 .strm",
-                        },
-                    },
-                    {
-                        "component": "VTextField",
-                        "props": {
-                            "model": "python_path",
-                            "label": "带 faster-whisper 的 Python 解释器",
-                            "hint": "例如 B:/ai/venv-whisper/Scripts/python.exe；到 B:/ai/venv-whisper/Scripts/pip install faster-whisper",
+                            "hint": "容器内路径，例如 /downloads/115/strm/115网盘/小姐姐/欧美",
                         },
                     },
                     {
                         "component": "VTextField",
                         "props": {
                             "model": "ffmpeg_path",
-                            "label": "ffmpeg 可执行文件",
-                            "hint": "例如 B:/tools/ffmpeg.exe；留空则从 PATH 查找",
+                            "label": "ffmpeg 路径",
+                            "hint": "留空则从 PATH 查找；容器里通常直接有 ffmpeg",
                         },
                     },
                     {
@@ -168,38 +154,23 @@ class StrmAiSubtitle(_PluginBase):
                     },
                     {
                         "component": "VSelect",
-                        "props": {
-                            "model": "model",
-                            "label": "Whisper 模型",
-                            "items": MODELS,
-                        },
+                        "props": {"model": "model", "label": "Whisper 模型", "items": MODELS},
                     },
                     {
                         "component": "VTextField",
-                        "props": {
-                            "model": "language",
-                            "label": "识别语言",
-                            "hint": "默认 zh；配合开启自动检测时可忽略",
-                        },
+                        "props": {"model": "language", "label": "识别语言", "hint": "默认 zh"},
                     },
-                    {
-                        "component": "VSwitch",
-                        "props": {"model": "auto_detect", "label": "自动检测语言"},
-                    },
+                    {"component": "VSwitch", "props": {"model": "auto_detect", "label": "自动检测语言"}},
                     {
                         "component": "VSelect",
-                        "props": {
-                            "model": "device",
-                            "label": "推理设备",
-                            "items": ["cpu", "cuda"],
-                        },
+                        "props": {"model": "device", "label": "推理设备", "items": ["cpu", "cuda"]},
                     },
                     {
                         "component": "VTextField",
                         "props": {
                             "model": "temp_dir",
                             "label": "临时音频目录",
-                            "hint": "强烈建议指向 B:/ 等非系统盘，避免占满 C 盘；留空用系统临时目录",
+                            "hint": "容器内可写目录，例如 /config/temp；留空用系统临时目录",
                         },
                     },
                     {
@@ -207,7 +178,7 @@ class StrmAiSubtitle(_PluginBase):
                         "props": {
                             "model": "hf_home",
                             "label": "模型缓存目录",
-                            "hint": "例如 B:/ai/models；首次运行会下载模型（small 约 500MB）",
+                            "hint": "留空用默认缓存；复用 AutoSubv3 已下载的模型可填其缓存路径",
                         },
                     },
                     {
@@ -223,22 +194,18 @@ class StrmAiSubtitle(_PluginBase):
                         "props": {
                             "model": "timeout",
                             "label": "单个视频超时（秒）",
-                            "hint": "0 表示不限制；长片建议 3600",
+                            "hint": "0 不限；长片建议 3600",
                         },
                     },
-                    {
-                        "component": "VSwitch",
-                        "props": {"model": "overwrite", "label": "覆盖已存在的 SRT"},
-                    },
+                    {"component": "VSwitch", "props": {"model": "overwrite", "label": "覆盖已存在的 SRT"}},
                 ],
             }
         ], {
             "enabled": False,
             "strm_dir": "",
-            "python_path": "",
             "ffmpeg_path": "",
             "ffmpeg_args": "",
-            "model": "small",
+            "model": "base",
             "language": "zh",
             "auto_detect": False,
             "device": "cpu",
@@ -266,11 +233,7 @@ class StrmAiSubtitle(_PluginBase):
                         "content": [
                             {
                                 "component": "VAlert",
-                                "props": {
-                                    "type": "info",
-                                    "variant": "tonal",
-                                    "text": self._last_summary,
-                                },
+                                "props": {"type": "info", "variant": "tonal", "text": self._last_summary},
                             }
                         ],
                     },
@@ -281,7 +244,7 @@ class StrmAiSubtitle(_PluginBase):
                 "props": {
                     "type": "warning",
                     "variant": "tonal",
-                    "text": "提示：手动执行发送命令 /strm字幕。字幕写到与 strm 同名的 .srt；已有字幕默认跳过。",
+                    "text": "手动执行发送命令 /strm字幕。字幕写到与 strm 同名的 .srt；已有字幕默认跳过。",
                 },
             },
         ]
@@ -317,7 +280,7 @@ class StrmAiSubtitle(_PluginBase):
         try:
             trigger = CronTrigger.from_crontab(self._cron)
         except Exception:  # noqa: BLE001
-            logger.warning(f"STRM AI 字幕：cron 表达式无效 {self._cron!r}，使用默认")
+            logger.warning(f"STRM AI 字幕：cron 无效 {self._cron!r}，使用默认")
             trigger = CronTrigger.from_crontab("0 3 * * *")
         return [
             {
@@ -333,13 +296,12 @@ class StrmAiSubtitle(_PluginBase):
     # 扫描与转录
     # ------------------------------------------------------------------
     def scan_task(self) -> None:
-        """定时服务入口。"""
         if self.get_state():
             self.start_scan()
 
     def start_scan(self) -> None:
-        """在后台线程发起一次扫描，避免阻塞 MoviePilot 事件循环。"""
-        with self._lock_guard():
+        """在后台线程发起一次扫描，避免阻塞事件循环。"""
+        with self._state_lock:
             if self._running:
                 logger.info("STRM AI 字幕：上一轮仍在执行，跳过本次触发")
                 return
@@ -349,12 +311,7 @@ class StrmAiSubtitle(_PluginBase):
         self._worker_thread = thread
         thread.start()
 
-    def _lock_guard(self):
-        # 保护 _running 标志，避免定时与命令并发触发
-        return self._state_lock
-
     def _scan_worker(self) -> None:
-        """后台线程：扫描 + 逐个转录。"""
         ok = fail = skip = 0
         errors: list[str] = []
         try:
@@ -364,37 +321,41 @@ class StrmAiSubtitle(_PluginBase):
                 logger.info(f"STRM AI 字幕：{self._last_summary}")
                 return
 
-            worker_py = Path(__file__).resolve().with_name("worker.py")
-            if not worker_py.is_file():
-                raise RuntimeError(f"缺少 worker.py：{worker_py}")
-            if not self._python_path or not Path(self._python_path).is_file():
-                raise RuntimeError("未配置有效的 Python 解释器路径（带 faster-whisper 的 venv）")
-
-            self._last_summary = f"开始处理 {len(jobs)} 个 strm ..."
-            logger.info(f"STRM AI 字幕：{self._last_summary}")
+            ffmpeg = core.resolve_ffmpeg(self._ffmpeg_path)
+            if self._model_cache is None:
+                self._last_summary = f"加载模型 {self._model}（首次会下载），共 {len(jobs)} 个 strm ..."
+                logger.info(f"STRM AI 字幕：{self._last_summary}")
+                self._model_cache = core.load_model(self._model, self._device, self._hf_home)
 
             for index, (strm_file, url) in enumerate(jobs, 1):
                 if self._stop_event.is_set():
-                    self._last_summary = f"已请求停止，完成 {ok} 成功 / {fail} 失败 / {skip} 跳过"
+                    self._last_summary = f"已请求停止；完成 {ok} 成功 / {fail} 失败 / {skip} 跳过"
                     break
                 out = strm_file.with_suffix(".srt")
                 if out.exists() and not self._overwrite:
                     skip += 1
                     continue
                 try:
-                    result = self._run_worker(worker_py, url, out)
-                    if result.get("ok"):
-                        if result.get("skipped"):
-                            skip += 1
-                        else:
-                            ok += 1
-                            logger.info(
-                                f"STRM AI 字幕：[{index}/{len(jobs)}] {strm_file.name} "
-                                f"完成（语言={result.get('lang')}, {result.get('segments')} 段）"
-                            )
-                    else:
-                        fail += 1
-                        errors.append(f"{strm_file.name}: {result.get('error', '未知错误')}")
+                    lang, count = core.generate_srt(
+                        model=self._model_cache,
+                        ffmpeg=ffmpeg,
+                        source=url,
+                        output=out,
+                        ffmpeg_args=self._ffmpeg_args,
+                        language=self._language,
+                        auto_detect=self._auto_detect,
+                        temp_dir=self._temp_dir,
+                        timeout=self._timeout,
+                        stop_event=self._stop_event,
+                    )
+                    ok += 1
+                    logger.info(
+                        f"STRM AI 字幕：[{index}/{len(jobs)}] {strm_file.name} "
+                        f"完成（语言={lang}, {count} 段）"
+                    )
+                except InterruptedError:
+                    self._last_summary = f"已请求停止；完成 {ok} 成功 / {fail} 失败 / {skip} 跳过"
+                    break
                 except Exception as e:  # noqa: BLE001
                     fail += 1
                     errors.append(f"{strm_file.name}: {e}")
@@ -404,10 +365,13 @@ class StrmAiSubtitle(_PluginBase):
             self._last_summary = f"完成：成功 {ok}，失败 {fail}，跳过 {skip}{detail}"
             logger.info(f"STRM AI 字幕：{self._last_summary}")
             self._post("STRM AI 字幕", self._last_summary)
+        except Exception as e:  # noqa: BLE001
+            self._last_summary = f"扫描失败：{e}"
+            logger.error(f"STRM AI 字幕：{self._last_summary}")
+            self._post("STRM AI 字幕", self._last_summary)
         finally:
-            with self._lock_guard():
+            with self._state_lock:
                 self._running = False
-            self._last_proc = None
 
     def _collect_jobs(self) -> list[tuple[Path, str]]:
         if not self._strm_dir:
@@ -426,62 +390,6 @@ class StrmAiSubtitle(_PluginBase):
             else:
                 logger.debug(f"STRM AI 字幕：跳过非直链 strm {f.name}")
         return jobs
-
-    def _run_worker(self, worker_py: Path, url: str, out: Path) -> dict:
-        cmd = [
-            self._python_path,
-            str(worker_py),
-            "--source", url,
-            "--output", str(out),
-            "--ffmpeg", self._ffmpeg_path,
-            "--model", self._model,
-            "--language", self._language,
-            "--device", self._device,
-        ]
-        if self._auto_detect:
-            cmd.append("--auto-detect")
-        if self._overwrite:
-            cmd.append("--overwrite")
-        if self._ffmpeg_args:
-            cmd += ["--ffmpeg-args", self._ffmpeg_args]
-        if self._temp_dir:
-            cmd += ["--temp-dir", self._temp_dir]
-        if self._hf_home:
-            cmd += ["--hf-home", self._hf_home]
-
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        self._last_proc = proc
-        try:
-            stdout, stderr = proc.communicate(timeout=self._timeout or None)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = proc.communicate()
-            return {"ok": False, "error": f"超时（{self._timeout}s）"}
-        finally:
-            self._last_proc = None
-
-        # worker 的最后一行 stdout 是 JSON 结果
-        payload: dict = {}
-        for line in (stdout or "").splitlines():
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError:
-                    pass
-        if payload:
-            return payload
-        tail = (stderr or "").strip()[-500:]
-        if proc.returncode != 0:
-            return {"ok": False, "error": tail or f"worker 退出码 {proc.returncode}"}
-        return {"ok": False, "error": tail or "worker 未返回结果"}
 
     def _post(self, title: str, text: str) -> None:
         try:
